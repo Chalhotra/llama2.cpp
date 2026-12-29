@@ -2,34 +2,39 @@
 #include <cassert>
 #include <cmath>
 #include <cstddef>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
-struct LayerWeights {
-    std::vector<float> rms_attention_weight;
-    std::vector<float> rms_ffn_weight;
-    std::vector<float> wq, wk, wv, wo;
-    std::vector<float> w1, w2, w3;
-};
 
 struct TransformerWeights {
     std::vector<float> token_embedding_table;
-    std::vector<float> wcls;
-    std::vector<LayerWeights> layers;
+    // Each tensor stores all layers contiguously in checkpoint order.
+    std::vector<float> rms_attention_weight;
+    std::vector<float> wq, wk, wv, wo;
+    std::vector<float> rms_ffn_weight;
+    std::vector<float> w1, w2, w3;
     std::vector<float> rms_final_weights;
+    std::vector<float> wcls;
+    bool shared_classifier = false;
 };
 struct Config {
-    std::size_t dim;
-    std::size_t hidden_dim;
-    std::size_t vocab_size;
-    std::size_t seq_len;
-    std::size_t n_heads;
-    std::size_t n_kv_heads;
-    std::size_t n_layers;
+    int dim;
+    int hidden_dim;
+    int n_layers;
+    int n_heads;
+    int n_kv_heads;
+    int vocab_size;
+    int seq_len;
 };
+
+static_assert(sizeof(int) == 4);
+static_assert(sizeof(Config) == 28);
 struct RunState {
     std::vector<float> x;
     std::vector<float> logits;
@@ -46,11 +51,13 @@ struct Transformer {
 
 Transformer build_transformer(Config config, TransformerWeights weights) {
     const std::size_t weight_count = weights.token_embedding_table.size();
-    if (config.dim == 0 || config.vocab_size == 0 ||
+    if (config.dim <= 0 || config.vocab_size <= 0 ||
         weight_count % config.dim != 0 ||
-        weight_count / config.dim != config.vocab_size ||
-        weights.wcls.size() != weight_count ||
-        weights.rms_final_weights.size() != config.dim) {
+        weight_count / config.dim !=
+            static_cast<std::size_t>(config.vocab_size) ||
+        weights.wcls.size() != (weights.shared_classifier ? 0 : weight_count) ||
+        weights.rms_final_weights.size() !=
+            static_cast<std::size_t>(config.dim)) {
         throw std::invalid_argument(
             "invalid embedding, classifier, or final RMSNorm weight sizes");
     }
@@ -62,7 +69,7 @@ Transformer build_transformer(Config config, TransformerWeights weights) {
     //     weights,
     // };
 
-    if (config.seq_len == 0 || config.n_heads == 0 || config.n_kv_heads == 0 ||
+    if (config.seq_len <= 0 || config.n_heads <= 0 || config.n_kv_heads <= 0 ||
         config.dim % config.n_heads != 0 ||
         config.n_heads % config.n_kv_heads != 0) {
         throw std::invalid_argument("invalid sequence length or head counts");
@@ -71,29 +78,29 @@ Transformer build_transformer(Config config, TransformerWeights weights) {
     const auto head_size = config.dim / config.n_heads;
     const auto kv_dim = head_size * config.n_kv_heads;
 
-    if (head_size % 2 != 0 || config.hidden_dim == 0 || config.n_layers == 0 ||
-        config.n_layers != weights.layers.size()) {
+    if (head_size % 2 != 0 || config.hidden_dim <= 0 || config.n_layers <= 0) {
         throw std::invalid_argument(
             "invalid head width, FFN width, or layer count");
     }
 
-    for (const auto& layer : weights.layers) {
-        if (layer.rms_attention_weight.size() != config.dim ||
-            layer.wq.size() != config.dim * config.dim ||
-            layer.wk.size() != kv_dim * config.dim ||
-            layer.wv.size() != kv_dim * config.dim) {
-            throw std::invalid_argument("invalid Q/K/V weight sizes");
-        }
-        const auto ffn_size = config.hidden_dim * config.dim;
-        if (layer.wo.size() != config.dim * config.dim ||
-            layer.rms_ffn_weight.size() != config.dim ||
-            layer.w1.size() != ffn_size || layer.w2.size() != ffn_size ||
-            layer.w3.size() != ffn_size) {
-            throw std::invalid_argument("invalid output or FFN weight sizes");
-        }
+    const auto layers = static_cast<std::size_t>(config.n_layers);
+    const auto norm_size = layers * config.dim;
+    const auto attention_size = norm_size * config.dim;
+    const auto kv_size = norm_size * kv_dim;
+    const auto ffn_size = norm_size * config.hidden_dim;
+    if (weights.rms_attention_weight.size() != norm_size ||
+        weights.wq.size() != attention_size || weights.wk.size() != kv_size ||
+        weights.wv.size() != kv_size) {
+        throw std::invalid_argument("invalid Q/K/V weight sizes");
+    }
+    if (weights.wo.size() != attention_size ||
+        weights.rms_ffn_weight.size() != norm_size ||
+        weights.w1.size() != ffn_size || weights.w2.size() != ffn_size ||
+        weights.w3.size() != ffn_size) {
+        throw std::invalid_argument("invalid output or FFN weight sizes");
     }
 
-    const auto cache_size = weights.layers.size() * config.seq_len * kv_dim;
+    const auto cache_size = layers * config.seq_len * kv_dim;
 
     RunState state;
 
@@ -105,7 +112,7 @@ Transformer build_transformer(Config config, TransformerWeights weights) {
     state.v.resize(kv_dim);
     state.key_cache.resize(cache_size);
     state.value_cache.resize(cache_size);
-    state.att.resize(config.n_heads * config.seq_len);
+    state.att.resize(static_cast<std::size_t>(config.n_heads) * config.seq_len);
     state.xb2.resize(config.dim);
     state.hb.resize(config.hidden_dim);
     state.hb2.resize(config.hidden_dim);
@@ -113,28 +120,103 @@ Transformer build_transformer(Config config, TransformerWeights weights) {
     return Transformer{std::move(state), config, std::move(weights)};
 }
 
+Transformer load_checkpoint(const std::string& path) {
+    static_assert(sizeof(float) == 4);
+
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) throw std::runtime_error("cannot open checkpoint: " + path);
+    file.exceptions(std::ios::failbit | std::ios::badbit);
+
+    const std::streamoff bytes = file.tellg();
+    file.seekg(0);
+
+    Config cfg{};
+    file.read(reinterpret_cast<char*>(&cfg), sizeof(cfg));
+
+    if (cfg.dim <= 0 || cfg.hidden_dim <= 0 || cfg.n_layers <= 0 ||
+        cfg.n_heads <= 0 || cfg.n_kv_heads <= 0 || cfg.seq_len <= 0 ||
+        cfg.vocab_size == 0 ||
+        cfg.vocab_size == std::numeric_limits<int>::min() ||
+        cfg.dim % cfg.n_heads != 0 || cfg.n_heads % cfg.n_kv_heads != 0) {
+        throw std::invalid_argument("invalid checkpoint header");
+    }
+
+    const bool shared = cfg.vocab_size > 0;
+    cfg.vocab_size = std::abs(cfg.vocab_size);
+
+    const std::size_t head_size = cfg.dim / cfg.n_heads;
+    if (head_size % 2 != 0) {
+        throw std::invalid_argument("invalid checkpoint head width");
+    }
+    const std::size_t kv_dim = head_size * cfg.n_kv_heads;
+    const std::size_t layer_width =
+        static_cast<std::size_t>(cfg.n_layers) * cfg.dim;
+
+    TransformerWeights w;
+    w.shared_classifier = shared;
+
+    std::size_t remaining = static_cast<std::size_t>(bytes) - sizeof(cfg);
+
+    auto read_table = [&](std::vector<float>& dst, std::size_t rows,
+                          std::size_t cols) {
+        if (rows > remaining / sizeof(float) / cols) {
+            throw std::runtime_error("weight table exceeds remaining file");
+        }
+
+        dst.resize(rows * cols);
+        const auto nbytes = dst.size() * sizeof(float);
+        file.read(reinterpret_cast<char*>(dst.data()), nbytes);
+        remaining -= nbytes;
+    };
+
+    read_table(w.token_embedding_table, cfg.vocab_size, cfg.dim);
+    read_table(w.rms_attention_weight, cfg.n_layers, cfg.dim);
+    read_table(w.wq, layer_width, cfg.dim);
+    read_table(w.wk, layer_width, kv_dim);
+    read_table(w.wv, layer_width, kv_dim);
+    read_table(w.wo, layer_width, cfg.dim);
+    read_table(w.rms_ffn_weight, cfg.n_layers, cfg.dim);
+    read_table(w.w1, layer_width, cfg.hidden_dim);
+    read_table(w.w2, layer_width, cfg.hidden_dim);
+    read_table(w.w3, layer_width, cfg.hidden_dim);
+    read_table(w.rms_final_weights, 1, cfg.dim);
+
+    const auto rope_bytes = cfg.seq_len * head_size * sizeof(float);
+    if (rope_bytes > remaining) {
+        throw std::runtime_error("missing RoPE data");
+    }
+    file.seekg(rope_bytes, std::ios::cur);
+    remaining -= rope_bytes;
+
+    if (!shared) read_table(w.wcls, cfg.vocab_size, cfg.dim);
+    if (remaining != 0) {
+        throw std::runtime_error("unexpected checkpoint length");
+    }
+
+    return build_transformer(cfg, std::move(w));
+}
 void rmsnorm(std::vector<float>& out, const std::vector<float>& x,
-             const std::vector<float>& weights);
-void lookup_embedding(const std::vector<float>& table, const std::size_t token,
+             const std::vector<float>& weights, std::size_t offset = 0);
+void lookup_embedding(const std::vector<float>& table, const int token,
                       std::vector<float>& x) {
     const float* row = table.data() + token * x.size();
     std::copy_n(row, x.size(), x.begin());
 }
 
 void matmul(std::vector<float>& xout, const std::vector<float>& w,
-            const std::vector<float>& x) {
+            const std::vector<float>& x, std::size_t offset = 0) {
     const std::size_t N = x.size();
     for (std::size_t i = 0; i < xout.size(); ++i) {
         float sum = 0.0f;
         for (std::size_t j = 0; j < N; ++j) {
-            sum += w[i * N + j] * x[j];
+            sum += w[offset + i * N + j] * x[j];
         }
         xout[i] = sum;
     }
 }
 
-void rope_positional_embeddings(std::vector<float>& vec, std::size_t head_size,
-                                std::size_t pos) {
+void rope_positional_embeddings(std::vector<float>& vec, int head_size,
+                                int pos) {
     for (std::size_t i = 0; i < vec.size(); i += 2) {
         const auto pair_offset = i % head_size;
         const float exponent = static_cast<float>(pair_offset) / head_size;
@@ -151,8 +233,9 @@ void rope_positional_embeddings(std::vector<float>& vec, std::size_t head_size,
 }
 
 void rmsnorm(std::vector<float>& out, const std::vector<float>& x,
-             const std::vector<float>& weights) {
-    if (x.empty() || out.size() != x.size() || weights.size() != x.size()) {
+             const std::vector<float>& weights, std::size_t offset) {
+    if (x.empty() || out.size() != x.size() || offset > weights.size() ||
+        x.size() > weights.size() - offset) {
         throw std::invalid_argument(
             "RMSNorm vectors must have the same nonzero size");
     }
@@ -169,12 +252,14 @@ void rmsnorm(std::vector<float>& out, const std::vector<float>& x,
     float inv_rms = 1.0f / std::sqrt(sum_of_squares + epsilon);
 
     for (std::size_t i = 0; i < size; i++) {
-        out[i] = (inv_rms * x[i]) * weights[i];
+        out[i] = (inv_rms * x[i]) * weights[offset + i];
     }
 }
 
-void attention_head(Transformer& model, std::size_t layer, std::size_t pos,
-                    std::size_t head) {
+void softmax(float* scores, int count);
+void project_qkv(Transformer& model, std::size_t layer, int pos);
+
+void attention_head(Transformer& model, std::size_t layer, int pos, int head) {
     const auto& cfg = model.config;
     auto& s = model.state;
 
@@ -184,16 +269,16 @@ void attention_head(Transformer& model, std::size_t layer, std::size_t pos,
     const auto kv_head = head / queries_per_kv_head;
 
     const float* q = s.q.data() + head * head_size;
-    float* scores = s.att.data() + head * cfg.seq_len;
+    float* scores = s.att.data() + static_cast<std::size_t>(head) * cfg.seq_len;
     float* out = s.xb.data() + head * head_size;
 
     const auto cache_base = layer * cfg.seq_len * kv_dim + kv_head * head_size;
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_size));
 
-    for (std::size_t t = 0; t <= pos; ++t) {
+    for (int t = 0; t <= pos; ++t) {
         const float* k = s.key_cache.data() + cache_base + t * kv_dim;
         float dot = 0.0f;
-        for (std::size_t i = 0; i < head_size; ++i) {
+        for (int i = 0; i < head_size; ++i) {
             dot += q[i] * k[i];
         }
         scores[t] = dot * scale;
@@ -202,17 +287,21 @@ void attention_head(Transformer& model, std::size_t layer, std::size_t pos,
     softmax(scores, pos + 1);
 
     std::fill_n(out, head_size, 0.0f);
-    for (std::size_t t = 0; t <= pos; ++t) {
+    for (int t = 0; t <= pos; ++t) {
         const float* v = s.value_cache.data() + cache_base + t * kv_dim;
-        for (std::size_t i = 0; i < head_size; ++i) {
+        for (int i = 0; i < head_size; ++i) {
             out[i] += scores[t] * v[i];
         }
     }
 }
-const std::vector<float>& forward(Transformer& transformer, std::size_t token,
-                                  std::size_t pos) {
-    if (token >= transformer.config.vocab_size) {
+const std::vector<float>& forward(Transformer& transformer, int token,
+                                  int pos) {
+    if (token < 0 || token >= transformer.config.vocab_size) {
         throw std::out_of_range("token ID outside the vocabulary");
+    }
+
+    if (pos < 0 || pos >= transformer.config.seq_len) {
+        throw std::out_of_range("position outside the sequence");
     }
 
     // references to all the relevant weights and configs from transformer
@@ -223,23 +312,25 @@ const std::vector<float>& forward(Transformer& transformer, std::size_t token,
     RunState& state = transformer.state;
     lookup_embedding(weights.token_embedding_table, token, state.x);
 
-    for (int l = 0; l < cfg.n_layers; l++) {
-        rmsnorm(state.xb, state.x, weights.layers[l].rms_attention_weight);
+    for (std::size_t l = 0; l < static_cast<std::size_t>(cfg.n_layers); ++l) {
+        const auto norm_offset = l * cfg.dim;
+        const auto ffn_offset = norm_offset * cfg.hidden_dim;
+        rmsnorm(state.xb, state.x, weights.rms_attention_weight, norm_offset);
 
         project_qkv(transformer, l, pos);
 
         for (int head = 0; head < cfg.n_heads; head++) {
             attention_head(transformer, l, pos, head);
         }
-        matmul(state.xb2, weights.layers[l].wo, state.xb);
+        matmul(state.xb2, weights.wo, state.xb, norm_offset * cfg.dim);
         for (int i = 0; i < cfg.dim; i++) {
             state.x[i] += state.xb2[i];
         }
 
-        rmsnorm(state.xb, state.x, weights.layers[l].rms_ffn_weight);
+        rmsnorm(state.xb, state.x, weights.rms_ffn_weight, norm_offset);
         // SwiGLU thing starts
-        matmul(state.hb, weights.layers[l].w1, state.xb);
-        matmul(state.hb2, weights.layers[l].w3, state.xb);
+        matmul(state.hb, weights.w1, state.xb, ffn_offset);
+        matmul(state.hb2, weights.w3, state.xb, ffn_offset);
 
         // real swiglu
 
@@ -253,7 +344,7 @@ const std::vector<float>& forward(Transformer& transformer, std::size_t token,
             state.hb[i] = val;
         }
 
-        matmul(state.xb, weights.layers[l].w2, state.hb);
+        matmul(state.xb, weights.w2, state.hb, ffn_offset);
 
         for (int i = 0; i < cfg.dim; i++) {
             state.x[i] += state.xb[i];
@@ -261,8 +352,10 @@ const std::vector<float>& forward(Transformer& transformer, std::size_t token,
     }
 
     rmsnorm(state.x, state.x, weights.rms_final_weights);
-    matmul(state.logits, weights.wcls,
-           state.x);  // return a const ref to logits
+    const auto& classifier = weights.shared_classifier
+                                 ? weights.token_embedding_table
+                                 : weights.wcls;
+    matmul(state.logits, classifier, state.x);
 
     return state.logits;
 }
@@ -281,15 +374,17 @@ bool near(const std::vector<float>& actual,
            std::equal(actual.begin(), actual.end(), expected.begin(),
                       [](float a, float b) { return std::abs(a - b) < 1e-5f; });
 }
-void project_qkv(Transformer& model, std::size_t layer, std::size_t pos) {
+void project_qkv(Transformer& model, std::size_t layer, int pos) {
     auto& s = model.state;
-    const auto& w = model.weights.layers[layer];
-
-    matmul(s.q, w.wq, s.xb);
-    matmul(s.k, w.wk, s.xb);
-    matmul(s.v, w.wv, s.xb);
-
+    const auto& w = model.weights;
+    const auto dim = model.config.dim;
     const auto kv_dim = s.k.size();
+    const auto kv_offset = layer * dim * kv_dim;
+
+    matmul(s.q, w.wq, s.xb, layer * dim * dim);
+    matmul(s.k, w.wk, s.xb, kv_offset);
+    matmul(s.v, w.wv, s.xb, kv_offset);
+
     const auto offset = (layer * model.config.seq_len + pos) * kv_dim;
     const auto head_size = (model.config.dim / model.config.n_heads);
     rope_positional_embeddings(s.q, head_size, pos);
@@ -299,34 +394,41 @@ void project_qkv(Transformer& model, std::size_t layer, std::size_t pos) {
     std::copy(s.v.begin(), s.v.end(), s.value_cache.data() + offset);
 }
 
-void softmax(float* scores, std::size_t count) {
+void softmax(float* scores, int count) {
     const float max_score = *std::max_element(scores, scores + count);
     float sum = 0.0f;
-    for (std::size_t i = 0; i < count; i++) {
+    for (int i = 0; i < count; i++) {
         scores[i] = std::exp(scores[i] - max_score);
         sum += scores[i];
     }
 
-    for (std::size_t i = 0; i < count; i++) {
+    for (int i = 0; i < count; i++) {
         scores[i] /= sum;
     }
 }
-int main() {
-    const LayerWeights layer{
-        {1, 1, 1, 1},                                        // norm weights
-        {1, 1, 0, 0, 0, 0, 2, 1, 0, 1, 0, -1, 1, 0, 0, -1},  // Wq
-        {1, 0, 1, 0, 0, 1, 0, 1},                            // Wk
-        {0, 1, 0, 0, 0, 0, -1, 1},                           // Wv
-    };
-    TransformerWeights weights{
-        {-1, 2, 0.5, 1, 0, 1, 0, 0},  // embeddings
-        {1, 0, 0, 0, 0, 1, 0, 0},     // classifier
-        {layer, layer},               // two layers for the offset test
-        {1, 1, 1, 1},                 // final norm weights
-    };
 
-    // dim, vocab_size, seq_len, n_heads, n_kv_heads
-    auto model = build_transformer({4, 2, 3, 2, 1}, std::move(weights));
+int main() {
+    TransformerWeights weights;
+    weights.token_embedding_table = {-1, 2, 0.5, 1, 0, 1, 0, 0};
+    weights.wcls = {1, 0, 0, 0, 0, 1, 0, 0};
+    weights.rms_final_weights = {1, 1, 1, 1};
+    weights.rms_attention_weight.resize(8, 1);
+    weights.rms_ffn_weight.resize(8, 1);
+    weights.wq.resize(16);
+    weights.wk.resize(8);
+    weights.wv.resize(8);
+    // Put the test projections in layer 1.
+    weights.wq.insert(weights.wq.end(),
+                      {1, 1, 0, 0, 0, 0, 2, 1, 0, 1, 0, -1, 1, 0, 0, -1});
+    weights.wk.insert(weights.wk.end(), {1, 0, 1, 0, 0, 1, 0, 1});
+    weights.wv.insert(weights.wv.end(), {0, 1, 0, 0, 0, 0, -1, 1});
+    weights.wo.resize(32);
+    weights.w1.resize(16);
+    weights.w2.resize(16);
+    weights.w3.resize(16);
+
+    // dim, hidden_dim, n_layers, n_heads, n_kv_heads, vocab_size, seq_len
+    auto model = build_transformer({4, 2, 2, 2, 1, 2, 3}, std::move(weights));
     auto& s = model.state;
 
     s.xb = {-1, 2, 0.5, 1};
