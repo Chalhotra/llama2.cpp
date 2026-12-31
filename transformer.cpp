@@ -11,7 +11,84 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <numeric>
+#include <cstdint>
 
+struct Tokenizer {
+    std::uint32_t max_token_length = 0;
+    std::vector<std::string> vocab;
+    std::vector<float> vocab_scores;
+};
+
+struct Sampler {
+    float temperature;
+    float top_p;
+    std::uint64_t rng_state;
+    std::vector<float> probs;
+    std::vector<int> order;  // im still kinda unsure, unnecessary storage?/
+
+    Sampler(int vocab_size, float temp, float p, std::uint64_t seed)
+        : temperature(temp), top_p(p), rng_state(seed) {
+        if (vocab_size <= 0 || !std::isfinite(temp) || temp < 0 ||
+            !std::isfinite(p) || p < 0 || p > 1 || seed == 0) {
+            throw std::invalid_argument("invalid sampler settings");
+        }
+
+        probs.resize(vocab_size);
+        order.resize(vocab_size);
+    }
+};
+
+int greedy_next(const std::vector<float>& logits) {
+    const auto best = std::max_element(logits.begin(), logits.end());
+    return static_cast<int>(best - logits.begin());
+}
+
+float random_f32(std::uint64_t& state) {
+    state ^= (state >> 12);
+    state ^= (state << 25);
+    state ^= (state >> 27);
+
+    const auto bits = state * 0x2545F4914F6CDD1DULL;
+
+    return static_cast<float>(bits >> 40) / 16777216.0f;
+}
+
+int draw_token(Sampler& s, float coin) {
+    auto& ids = s.order;
+    const auto& probabilities = s.probs;
+
+    std::iota(ids.begin(), ids.end(), 0);
+
+    std::size_t count = ids.size();
+    float scale = 1.0f;
+    if (s.top_p > 0.0f && s.top_p < 1.0f) {
+        std::sort(ids.begin(), ids.end(), [&](int a, int b) {
+            return probabilities[a] == probabilities[b]
+                       ? a < b
+                       : probabilities[a] > probabilities[b];
+        });
+
+        scale = 0.0f;
+        count = 0;
+        while (count < ids.size()) {
+            scale += probabilities[ids[count]];
+            ++count;
+            if (scale > s.top_p) break;
+        }
+    }
+
+    float target = scale * coin;
+    float cdf = 0.0f;
+    for (auto i = 0; i < count; i++) {
+        cdf += probabilities[ids[i]];
+        if (cdf > target) {
+            return ids[i];
+        }
+    }
+
+    return ids[count - 1];
+}
 struct TransformerWeights {
     std::vector<float> token_embedding_table;
     // Each tensor stores all layers contiguously in checkpoint order.
@@ -195,6 +272,54 @@ Transformer load_checkpoint(const std::string& path) {
 
     return build_transformer(cfg, std::move(w));
 }
+
+Tokenizer load_tokenizer(const std::string& path, int vocab_size) {
+    static_assert(sizeof(float) == 4);
+    if (vocab_size <= 0) {
+        throw std::invalid_argument("invalid vocabulary size");
+    }
+
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) throw std::runtime_error("cannot open tokenizer: " + path);
+    file.exceptions(std::ios::failbit | std::ios::badbit);
+
+    const std::streamoff bytes = file.tellg();
+    file.seekg(0);
+
+    // Four header bytes, then at least a score and a length per ID.
+    if (bytes < 4 + 8LL * vocab_size) {
+        throw std::runtime_error("tokenizer too small for vocabulary");
+    }
+
+    Tokenizer t;
+    file.read(reinterpret_cast<char*>(&t.max_token_length),
+              sizeof(t.max_token_length));
+
+    t.vocab.resize(vocab_size);
+    t.vocab_scores.resize(vocab_size);
+
+    for (int id = 0; id < vocab_size; ++id) {
+        std::int32_t len;
+        file.read(reinterpret_cast<char*>(&t.vocab_scores[id]), sizeof(float));
+        file.read(reinterpret_cast<char*>(&len), sizeof(len));
+
+        if (len <= 0 || static_cast<std::uint32_t>(len) > t.max_token_length ||
+            len > bytes - file.tellg()) {
+            throw std::runtime_error("invalid token length at ID " +
+                                     std::to_string(id));
+        }
+
+        auto& piece = t.vocab[id];
+        piece.resize(len);
+        file.read(piece.data(), len);
+    }
+
+    if (file.tellg() != bytes) {
+        throw std::runtime_error("unexpected trailing tokenizer bytes");
+    }
+
+    return t;
+}
 void rmsnorm(std::vector<float>& out, const std::vector<float>& x,
              const std::vector<float>& weights, std::size_t offset = 0);
 void lookup_embedding(const std::vector<float>& table, const int token,
@@ -294,8 +419,7 @@ void attention_head(Transformer& model, std::size_t layer, int pos, int head) {
         }
     }
 }
-const std::vector<float>& forward(Transformer& transformer, int token,
-                                  int pos) {
+std::vector<float>& forward(Transformer& transformer, int token, int pos) {
     if (token < 0 || token >= transformer.config.vocab_size) {
         throw std::out_of_range("token ID outside the vocabulary");
     }
@@ -358,6 +482,22 @@ const std::vector<float>& forward(Transformer& transformer, int token,
     matmul(state.logits, classifier, state.x);
 
     return state.logits;
+}
+
+int sample(std::vector<float>& logits, Sampler& sampler) {
+    if (logits.size() != sampler.probs.size()) {
+        throw std::invalid_argument("sampler vocab mismatch");
+    }
+
+    if (sampler.temperature == 0.0f) return greedy_next(logits);
+
+    for (std::size_t i = 0; i < logits.size(); i++) {
+        sampler.probs[i] = logits[i] / sampler.temperature;
+    }
+
+    softmax(sampler.probs.data(), static_cast<int>(sampler.probs.size()));
+    const float coin = random_f32(sampler.rng_state);
+    return draw_token(sampler, coin);
 }
 
 void print_scores(std::string_view label, const std::vector<float>& scores) {
