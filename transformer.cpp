@@ -14,6 +14,9 @@
 #include <numeric>
 #include <cstdint>
 #include <charconv>
+#include <cctype>
+#include <chrono>
+#include <ctime>
 
 struct Tokenizer {
     std::uint32_t max_token_length = 0;
@@ -674,45 +677,179 @@ std::string decode(const Tokenizer& t, int prev_token, int token) {
 
     return std::string(piece);
 }
-int main() {
-    TransformerWeights weights;
-    weights.token_embedding_table = {-1, 2, 0.5, 1, 0, 1, 0, 0};
-    weights.wcls = {1, 0, 0, 0, 0, 1, 0, 0};
-    weights.rms_final_weights = {1, 1, 1, 1};
-    weights.rms_attention_weight.resize(8, 1);
-    weights.rms_ffn_weight.resize(8, 1);
-    weights.wq.resize(16);
-    weights.wk.resize(8);
-    weights.wv.resize(8);
-    // Put the test projections in layer 1.
-    weights.wq.insert(weights.wq.end(),
-                      {1, 1, 0, 0, 0, 0, 2, 1, 0, 1, 0, -1, 1, 0, 0, -1});
-    weights.wk.insert(weights.wk.end(), {1, 0, 1, 0, 0, 1, 0, 1});
-    weights.wv.insert(weights.wv.end(), {0, 1, 0, 0, 0, 0, -1, 1});
-    weights.wo.resize(32);
-    weights.w1.resize(16);
-    weights.w2.resize(16);
-    weights.w3.resize(16);
 
-    // dim, hidden_dim, n_layers, n_heads, n_kv_heads, vocab_size, seq_len
-    auto model = build_transformer({4, 2, 2, 2, 1, 2, 3}, std::move(weights));
-    auto& s = model.state;
+void generate(Transformer& model, const Tokenizer& t, Sampler& sampler,
+              std::string_view prompt, int steps) {
+    const auto ids = encode(prompt, t, true, false);
 
-    s.xb = {-1, 2, 0.5, 1};
-    project_qkv(model, 1, 1);
-    assert((s.q == std::vector<float>{1, 2, 1, -2}));
-    assert(s.key_cache[8] == -0.5f && s.key_cache[9] == 3);
-    assert(s.value_cache[8] == 2 && s.value_cache[9] == 0.5f);
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point start;
+    int token = ids.front();
+    int pos = 0;
+    while (pos < steps) {
+        auto& logits = forward(model, token, pos);
+        ++pos;
+        int next = static_cast<std::size_t>(pos) < ids.size()
+                       ? ids[pos] : sample(logits, sampler);
+        if (next == 1) break;
 
-    s.xb = {0, 1, 0, 0};
-    project_qkv(model, 1, 2);
-    assert(s.key_cache[10] == 0 && s.key_cache[11] == 1);
-    assert(s.value_cache[10] == 1 && s.value_cache[11] == 0);
+        safe_printf(decode(t, token, next));
+        std::cout.flush();
+        token = next;
+        if (pos == 1) start = Clock::now();
+    }
 
-    // The second call reused the scratch vectors. The old cache slot survived.
-    assert(s.key_cache[8] == -0.5f && s.key_cache[9] == 3);
-    assert(s.value_cache[8] == 2 && s.value_cache[9] == 0.5f);
+    std::cout << std::endl;
+    if (pos > 1) {
+        const std::chrono::duration<double> elapsed = Clock::now() - start;
+        if (elapsed.count() > 0) {
+            std::cerr << "achieved tok/s: " << std::fixed << std::setprecision(6)
+                      << (pos - 1) / elapsed.count() << '\n';
+        }
+    }
+}
 
-    // MHA
-    const auto first_head = std::vector<float>(s.q.begin(), s.q.begin() + 2);
+void chat(Transformer& model, const Tokenizer& tokenizer, Sampler& sampler,
+          const char* prompt, const char* system_prompt, int steps) {
+    std::string system;
+    if (system_prompt) {
+        system = system_prompt;
+    } else {
+        std::cout << "Enter system prompt (optional): ";
+        if (!std::getline(std::cin, system)) return;
+    }
+
+    int pos = 0;
+    while (pos < steps) {
+        std::string user;
+        if (pos == 0 && prompt) {
+            user = prompt;
+        } else {
+            std::cout << "User: ";
+            if (!std::getline(std::cin, user)) break;
+        }
+
+        std::string turn = "[INST] ";
+        if (pos == 0 && !system.empty()) {
+            turn += "<<SYS>>\n" + system + "\n<</SYS>>\n\n";
+        }
+        turn += user + " [/INST]";
+        const auto ids = encode(turn, tokenizer);
+        for (int token : ids) {
+            if (pos == steps) return;
+            forward(model, token, pos++);
+        }
+
+        std::cout << "Assistant: ";
+        int token = ids.back();
+        while (pos < steps) {
+            int next = sample(model.state.logits, sampler);
+            forward(model, next, pos++);
+            if (next == 2) break;
+            safe_printf(decode(tokenizer, token, next));
+            std::cout.flush();
+            token = next;
+        }
+        std::cout << '\n';
+    }
+}
+
+void usage(std::ostream& out, const char* program) {
+    out << "Usage: " << program << " CHECKPOINT [options]\n"
+        << "       " << program << " CHECKPOINT TOKENIZER [PROMPT] [options]\n"
+        << "Example: " << program << " model.bin -n 256 -i \"Once upon a time\"\n"
+        << "  -t FLOAT   temperature (default 1.0, 0 for greedy)\n"
+        << "  -p FLOAT   top-p sampling threshold in [0,1] (default 0.9)\n"
+        << "  -s INT     random seed (default current time)\n"
+        << "  -n INT     steps including prompt (default 256, 0 for context limit)\n"
+        << "  -i TEXT    input prompt\n"
+        << "  -z PATH    tokenizer file (default tokenizer.bin)\n"
+        << "  -m MODE    generate (default) or chat\n"
+        << "  -y TEXT    system prompt for chat\n"
+        << "Positional tokenizer defaults to greedy, 64 steps and 'Once upon a time'.\n";
+}
+
+template <typename T>
+T parse_number(std::string_view value, std::string_view flag) {
+    T number{};
+    const auto end = value.data() + value.size();
+    const auto result = std::from_chars(value.data(), end, number);
+    if (result.ec != std::errc{} || result.ptr != end || !std::isfinite(number)) {
+        throw std::invalid_argument("invalid value for " + std::string(flag));
+    }
+    return number;
+}
+
+int main(int argc, char* argv[]) {
+    if (argc < 2) {
+        usage(std::cerr, argv[0]);
+        return 1;
+    }
+    if (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h") {
+        usage(std::cout, argv[0]);
+        return 0;
+    }
+
+    const char* tokenizer_path = "tokenizer.bin";
+    const char* prompt = nullptr;
+    const char* system_prompt = nullptr;
+    std::string_view mode = "generate";
+    float temperature = 1.0f;
+    float top_p = 0.9f;
+    long long seed = 0;
+    int steps = 256;
+    int i = 2;
+    const bool positional = i < argc && argv[i][0] != '-';
+    if (positional) {
+        tokenizer_path = argv[i++];
+        if (i < argc && argv[i][0] != '-') prompt = argv[i++];
+        temperature = 0;
+        steps = 64;
+    }
+
+    try {
+        for (; i < argc; i += 2) {
+            const std::string_view flag = argv[i];
+            if (i + 1 >= argc) throw std::invalid_argument("missing option value");
+            const char* value = argv[i + 1];
+            if (flag == "-t") temperature = parse_number<float>(value, flag);
+            else if (flag == "-p") top_p = parse_number<float>(value, flag);
+            else if (flag == "-s") seed = parse_number<long long>(value, flag);
+            else if (flag == "-n") steps = parse_number<int>(value, flag);
+            else if (flag == "-i") prompt = value;
+            else if (flag == "-z") tokenizer_path = value;
+            else if (flag == "-m") mode = value;
+            else if (flag == "-y") system_prompt = value;
+            else throw std::invalid_argument("unknown option: " + std::string(flag));
+        }
+        if (mode != "chat" && mode != "generate") {
+            throw std::invalid_argument("unknown mode: " + std::string(mode));
+        }
+    } catch (const std::invalid_argument& error) {
+        std::cerr << error.what() << '\n';
+        usage(std::cerr, argv[0]);
+        return 1;
+    }
+
+    try {
+        if (seed <= 0) seed = std::time(nullptr);
+        if (temperature < 0) temperature = 0;
+        if (top_p < 0 || top_p > 1) top_p = 0.9f;
+
+        auto model = load_checkpoint(argv[1]);
+        if (steps <= 0 || steps > model.config.seq_len) steps = model.config.seq_len;
+        const int vocab_size = model.config.vocab_size;
+        const auto tokenizer = load_tokenizer(tokenizer_path, vocab_size);
+        Sampler sampler(vocab_size, temperature, top_p, seed);
+
+        if (mode == "chat") {
+            chat(model, tokenizer, sampler, prompt, system_prompt, steps);
+        } else {
+            if (!prompt) prompt = positional ? "Once upon a time" : "";
+            generate(model, tokenizer, sampler, prompt, steps);
+        }
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
 }
