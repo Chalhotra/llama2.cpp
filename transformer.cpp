@@ -13,11 +13,13 @@
 #include <vector>
 #include <numeric>
 #include <cstdint>
+#include <charconv>
 
 struct Tokenizer {
     std::uint32_t max_token_length = 0;
     std::vector<std::string> vocab;
     std::vector<float> vocab_scores;
+    std::vector<int> sorted_ids;
 };
 
 struct Sampler {
@@ -318,7 +320,111 @@ Tokenizer load_tokenizer(const std::string& path, int vocab_size) {
         throw std::runtime_error("unexpected trailing tokenizer bytes");
     }
 
+    t.sorted_ids.resize(t.vocab.size());
+    std::iota(t.sorted_ids.begin(), t.sorted_ids.end(), 0);
+
+    std::sort(t.sorted_ids.begin(), t.sorted_ids.end(),
+              [&](int a, int b) { return t.vocab[a] < t.vocab[b]; });
     return t;
+}
+
+int str_lookup(const Tokenizer& t, std::string_view piece) {
+    const auto& ids = t.sorted_ids;
+    const auto it = std::lower_bound(
+        ids.begin(), ids.end(), piece,
+        [&](int id, std::string_view b) { return t.vocab[id] < b; });
+
+    if (it == ids.end() || t.vocab[*it] != piece) {
+        return -1;
+    }
+
+    return *it;
+}
+
+bool is_continuation(unsigned char byte) { return (byte & 0xC0) == 0x80; }
+
+void append_text_tokens(const Tokenizer& t, std::string_view text,
+                        std::vector<int>& tokens) {
+    std::string str_buffer;
+
+    for (std::size_t i = 0; i < text.size(); i++) {
+        if (!is_continuation(text[i])) str_buffer.clear();
+
+        str_buffer.push_back(text[i]);
+
+        if (str_buffer.size() < 4 && i + 1 < text.size() &&
+            is_continuation(text[i + 1])) {
+            continue;
+        }
+
+        const int id = str_lookup(t, str_buffer);
+
+        if (id != -1) {
+            tokens.push_back(id);
+        } else {
+            for (unsigned char byte : str_buffer) {
+                tokens.push_back(byte + 3);
+            }
+        }
+
+        str_buffer.clear();
+    }
+}
+
+// below is the BPE best pair merging helper
+bool merge_best_pair(const Tokenizer& t, std::vector<int>& tokens) {
+    float best_score = -1e10f;
+    int best_id = -1;
+    std::size_t best_idx = 0;
+
+    for (std::size_t i = 0; i + 1 < tokens.size(); i++) {
+        const auto& left = t.vocab[tokens[i]];
+        const auto& right = t.vocab[tokens[i + 1]];
+
+        const int id = str_lookup(t, left + right);
+        if (id != -1 && t.vocab_scores[id] > best_score) {
+            best_score = t.vocab_scores[id];
+            best_id = id;
+            best_idx = i;
+        }
+    }
+
+    if (best_id == -1) return false;
+
+    tokens[best_idx] = best_id;
+    tokens.erase(tokens.begin() + best_idx + 1);
+    return true;
+}
+
+std::vector<int> encode(const std::string_view text, const Tokenizer& t,
+                        bool bos = true, bool eos = false) {
+    std::vector<int> tokens;
+    tokens.reserve(text.size() + 3);  // +1 for bos, +1 for eos, +1 idk y
+
+    if (bos) tokens.push_back(1);
+
+    if (!text.empty()) {
+        const int space = str_lookup(t, " ");
+        if (space == -1) throw std::runtime_error("missing space token");
+        tokens.push_back(space);
+    }
+
+    append_text_tokens(t, text, tokens);
+
+    while (merge_best_pair(t, tokens)) {
+    }
+
+    if (eos) tokens.push_back(2);
+
+    return tokens;
+}
+
+void safe_printf(std::string_view piece) {
+    for (unsigned char byte : piece) {
+        if (byte >= 0x80 || std::isprint(byte) || std::isspace(byte)) {
+            std::cout.put(static_cast<char>(byte));
+        }
+    }
 }
 void rmsnorm(std::vector<float>& out, const std::vector<float>& x,
              const std::vector<float>& weights, std::size_t offset = 0);
@@ -546,7 +652,28 @@ void softmax(float* scores, int count) {
         scores[i] /= sum;
     }
 }
+// just putting this here right now, don't fully understand it :((((
+std::string decode(const Tokenizer& t, int prev_token, int token) {
+    std::string_view piece = t.vocab.at(token);
 
+    if (prev_token == 1 && !piece.empty() && piece.front() == ' ') {
+        piece.remove_prefix(1);
+    }
+
+    if (piece.size() == 6 && piece.substr(0, 3) == "<0x" &&
+        piece.back() == '>') {
+        const char* first = piece.data() + 3;
+        const char* end = first + 2;
+        unsigned int byte = 0;
+
+        const auto result = std::from_chars(first, end, byte, 16);
+        if (result.ec == std::errc{} && result.ptr == end) {
+            return std::string(1, static_cast<char>(byte));
+        }
+    }
+
+    return std::string(piece);
+}
 int main() {
     TransformerWeights weights;
     weights.token_embedding_table = {-1, 2, 0.5, 1, 0, 1, 0, 0};
